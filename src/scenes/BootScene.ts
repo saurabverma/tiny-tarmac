@@ -35,9 +35,15 @@ export class BootScene extends Phaser.Scene {
 
   create() {
     if (import.meta.env.DEV) {
-      const airportId = new URLSearchParams(window.location.search).get('airport');
+      const params = new URLSearchParams(window.location.search);
+      const airportId = params.get('airport');
       if (airportId && AIRPORTS.some((airport) => airport.id === airportId)) {
-        this.scene.start('game', { airportId, seed: 424242 });
+        const seedParam = params.get('seed');
+        const seed = seedParam === null ? 424242 : Number(seedParam);
+        if (!Number.isSafeInteger(seed)) {
+          throw new Error(`Invalid development seed: ${seedParam}`);
+        }
+        this.scene.start('game', { airportId, seed });
         return;
       }
     }

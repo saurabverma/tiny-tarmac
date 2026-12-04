@@ -93,7 +93,7 @@ export class GameOverScene extends Phaser.Scene {
       })
       .setOrigin(0.5);
     this.add
-      .text(cx, 400, 'FLIGHTS HANDLED', { fontFamily: FONT, fontSize: '12px', color: soft })
+      .text(cx, 400, 'FINAL SCORE', { fontFamily: FONT, fontSize: '12px', color: soft })
       .setOrigin(0.5)
       .setLetterSpacing(4);
 

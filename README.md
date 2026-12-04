@@ -81,6 +81,34 @@ npm test         # headless simulation tests (vitest)
 npm run build    # production build to dist/
 ```
 
+### Local Python bot
+
+The standalone Python DQN bot uses Playwright and the development-only simulation
+hook. It ranks safe runway clearances, trains after each game, and reports score per
+simulated minute plus a rolling rate. It randomizes the airport and traffic seed by
+default; individual scores can vary while the policy learns. Score uploads to the
+shared leaderboard are blocked.
+
+Install the Python dependencies and Playwright's Chromium browser:
+
+```bash
+python -m pip install -r requirements.txt
+python -m playwright install chromium
+```
+
+With `pnpm dev` (or `npm run dev`) running, start one training game:
+
+```bash
+python scripts/play_tiny_tarmac.py --headed
+```
+
+The bot saves weights to `weights/tiny_tarmac_dqn.npz` after the run and automatically
+loads them next time. Use `--fresh` to start with new weights, `--weights PATH` to
+choose a checkpoint, or `--airport chennai --seed 424242` for a repeatable airport and
+traffic sequence. `--airport` accepts all ten airport IDs or `random` (the default).
+Omit `--headed` to run Chromium in the background; `-s` accepts speeds `1` through
+`4`, and `-p` sets the polling interval in milliseconds.
+
 Built with [Phaser 3](https://phaser.io), TypeScript, and Vite. The flight simulation is
 plain TypeScript with no engine dependencies, driven at a fixed timestep and fully unit-tested;
 Phaser handles rendering and input. Gameplay maps are drawn procedurally; the menu uses

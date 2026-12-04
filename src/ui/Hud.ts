@@ -44,17 +44,17 @@ export class Hud {
     this.windG = scene.add.graphics().setDepth(10);
 
     this.score = scene.add
-      .text(WORLD.w - 30, 14, '0', {
+      .text(30, 82, '0', {
         fontFamily: FONT,
         fontSize: '44px',
         fontStyle: '700',
         color: ink,
       })
-      .setOrigin(1, 0)
+      .setOrigin(0, 0)
       .setDepth(10);
     scene.add
-      .text(WORLD.w - 30, 64, 'FLIGHTS', { fontFamily: FONT, fontSize: '12px', color: soft })
-      .setOrigin(1, 0)
+      .text(30, 132, 'SCORE', { fontFamily: FONT, fontSize: '12px', color: soft })
+      .setOrigin(0, 0)
       .setLetterSpacing(3)
       .setDepth(10);
     this.accentCss = toCss(def.accent);
