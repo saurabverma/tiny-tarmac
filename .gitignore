@@ -4,6 +4,7 @@ dist/
 .DS_Store
 CLAUDE.md
 *.log
+*.pyc
 .vite/
 coverage/
 .vercel/
