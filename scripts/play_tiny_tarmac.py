@@ -167,7 +167,7 @@ def parse_args() -> argparse.Namespace:
         "-H",
         "--headed",
         action="store_true",
-        help="show the Chromium window while the bot plays",
+        help="show a maximized Chromium window while the bot plays",
     )
     parser.add_argument(
         "-s",
@@ -716,7 +716,7 @@ def candidate_actions(state: dict, reward_rate: float) -> list[dict]:
                     }
                 )
 
-        if plane["state"] in {"INBOUND", "ORBITING"}:
+        if plane["state"] in {"INBOUND", "ORBITING", "ON_APPROACH"}:
             for hold in state["holds"]:
                 if hold["hasRoom"]:
                     actions.append(
@@ -895,7 +895,10 @@ def main() -> None:
 
     with sync_playwright() as playwright:
         try:
-            browser = playwright.chromium.launch(headless=not args.headed)
+            browser = playwright.chromium.launch(
+                headless=not args.headed,
+                args=["--start-maximized"] if args.headed else [],
+            )
         except PlaywrightError as error:
             raise SystemExit(
                 "Could not launch Chromium. Run `python -m playwright install chromium` "
@@ -903,10 +906,13 @@ def main() -> None:
             ) from error
 
         try:
-            context = browser.new_context(
-                viewport={"width": 1600, "height": 1000},
-                screen={"width": 1600, "height": 1000},
-            )
+            if args.headed:
+                context = browser.new_context(no_viewport=True)
+            else:
+                context = browser.new_context(
+                    viewport={"width": 1600, "height": 1000},
+                    screen={"width": 1600, "height": 1000},
+                )
 
             def guard_score_upload(route) -> None:
                 nonlocal blocked_uploads

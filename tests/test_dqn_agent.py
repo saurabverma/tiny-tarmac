@@ -78,7 +78,7 @@ class DQNAgentTests(unittest.TestCase):
         self.assertEqual(features.shape, (FEATURE_SIZE,))
         self.assertTrue(np.all(np.isfinite(features)))
 
-    def test_candidate_builder_masks_closed_runways(self):
+    def test_candidate_builder_masks_closed_runways_and_offers_approach_hold(self):
         plane = {
             "id": "p1",
             "code": "AA1",
@@ -129,6 +129,29 @@ class DQNAgentTests(unittest.TestCase):
         }
 
         self.assertEqual(land_runways, {"r1"})
+
+        approaching = {**plane, "state": "ON_APPROACH", "runwayId": "r1"}
+        hold = {
+            "id": "h1",
+            "x": 400.0,
+            "y": 300.0,
+            "members": 1,
+            "capacity": 3,
+            "hasRoom": True,
+        }
+        state["planes"] = [approaching]
+        state["holds"] = [hold]
+        actions = candidate_actions(state, reward_rate=6.0)
+        hold_actions = [action for action in actions if action["type"] == "hold"]
+
+        self.assertEqual(
+            [(action["plane"]["id"], action["target"]["id"]) for action in hold_actions],
+            [("p1", "h1")],
+        )
+
+        state["holds"] = [{**hold, "hasRoom": False}]
+        actions = candidate_actions(state, reward_rate=6.0)
+        self.assertFalse(any(action["type"] == "hold" for action in actions))
 
 
 if __name__ == "__main__":

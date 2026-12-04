@@ -106,8 +106,9 @@ The bot saves weights to `weights/tiny_tarmac_dqn.npz` after the run and automat
 loads them next time. Use `--fresh` to start with new weights, `--weights PATH` to
 choose a checkpoint, or `--airport chennai --seed 424242` for a repeatable airport and
 traffic sequence. `--airport` accepts all ten airport IDs or `random` (the default).
-Omit `--headed` to run Chromium in the background; `-s` accepts speeds `1` through
-`4`, and `-p` sets the polling interval in milliseconds.
+`--headed` opens Chromium maximized with browser controls visible; omit it to run the
+browser in the background. The game fits the whole map to the available viewport.
+`-s` accepts speeds `1` through `4`, and `-p` sets the polling interval in milliseconds.
 
 Built with [Phaser 3](https://phaser.io), TypeScript, and Vite. The flight simulation is
 plain TypeScript with no engine dependencies, driven at a fixed timestep and fully unit-tested;
