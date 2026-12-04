@@ -7,6 +7,7 @@ import argparse
 import math
 import random
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
@@ -40,6 +41,7 @@ LOCAL_BASE_URL = "http://localhost:5199"
 SCORE_ENDPOINT_PATH = "/api/scores"
 APPROACH_DISTANCE = 210
 ARRIVAL_FUEL_PRIORITY = 45
+HOLD_FUEL_FLOOR = 10.0
 TAXI_TIME = 2.6
 LANDING_ROLL_TIME = 2.3
 LANDING_HEADWAY = 12.0
@@ -152,9 +154,9 @@ COMMAND_JS = """({method, planeId, targetId}) => {
 }"""
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Train the Tiny Tarmac DQN on one local game episode."
+        description="Train the Tiny Tarmac DQN on local game episode(s)."
     )
     parser.add_argument(
         "-a",
@@ -174,15 +176,13 @@ def parse_args() -> argparse.Namespace:
         "--speed",
         type=int,
         choices=(1, 2, 3, 4),
-        default=1,
-        help="in-game speed from 1x to 4x (default: 1x)",
+        help="in-game speed from 1x to 4x (single-game default: 1x; parallel: random)",
     )
     parser.add_argument(
         "-p",
         "--poll-ms",
         type=int,
-        default=100,
-        help="how often to inspect the simulation (default: 100)",
+        help="poll interval in milliseconds (single-game default: 100; parallel: random 20-100)",
     )
     parser.add_argument(
         "--seed",
@@ -200,9 +200,21 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="ignore existing checkpoint weights and start with a new model",
     )
-    args = parser.parse_args()
-    if args.poll_ms < 20:
+    parser.add_argument(
+        "-m",
+        "--parallel-games",
+        type=int,
+        default=1,
+        metavar="N",
+        help="run N games concurrently in headless mode (default: 1)",
+    )
+    args = parser.parse_args(argv)
+    if args.poll_ms is not None and args.poll_ms < 20:
         parser.error("--poll-ms must be at least 20")
+    if args.parallel_games < 1:
+        parser.error("--parallel-games must be at least 1")
+    if args.parallel_games > 1 and args.headed:
+        parser.error("--parallel-games greater than 1 is headless-only; remove --headed")
     return args
 
 
@@ -216,6 +228,36 @@ def choose_episode_settings(airport_option: str, seed_option: int | None, rng=No
         raise ValueError(f"Unknown airport: {airport_option}")
     seed = seed_option if seed_option is not None else chooser.randrange(1, 2**31)
     return airport, seed
+
+
+def build_game_settings(
+    airport_option: str,
+    seed_option: int | None,
+    speed_option: int | None,
+    poll_ms_option: int | None,
+    game_count: int,
+    rng=None,
+) -> list[dict]:
+    chooser = rng or random.SystemRandom()
+    settings = []
+    for index in range(game_count):
+        worker_seed = seed_option + index if seed_option is not None else None
+        airport, seed = choose_episode_settings(airport_option, worker_seed, chooser)
+        speed = speed_option
+        if speed is None:
+            speed = chooser.choice((1, 2, 3, 4)) if game_count > 1 else 1
+        poll_ms = poll_ms_option
+        if poll_ms is None:
+            poll_ms = chooser.randint(20, 100) if game_count > 1 else 100
+        settings.append(
+            {
+                "airport": airport,
+                "seed": seed,
+                "speed": speed,
+                "poll_ms": poll_ms,
+            }
+        )
+    return settings
 
 
 def snapshot(page) -> dict:
@@ -716,7 +758,10 @@ def candidate_actions(state: dict, reward_rate: float) -> list[dict]:
                     }
                 )
 
-        if plane["state"] in {"INBOUND", "ORBITING", "ON_APPROACH"}:
+        if (
+            plane["fuel"] > HOLD_FUEL_FLOOR
+            and plane["state"] in {"INBOUND", "ORBITING", "ON_APPROACH"}
+        ):
             for hold in state["holds"]:
                 if hold["hasRoom"]:
                     actions.append(
@@ -759,21 +804,25 @@ def send_command(
     plane: dict,
     target: dict,
     action: str,
+    run_label: str | None = None,
 ) -> bool:
     accepted = page.evaluate(
         COMMAND_JS,
         {"method": method, "planeId": plane["id"], "targetId": target["id"]},
     )
+    timestamp = format_time(state["t"])
+    if run_label is not None:
+        timestamp = f"{run_label} {timestamp}"
     if not accepted:
         print(
-            f"[{format_time(state['t'])}] Game rejected {action} for {plane['code']}; "
+            f"[{timestamp}] Game rejected {action} for {plane['code']}; "
             "rechecking on the next poll.",
             file=sys.stderr,
             flush=True,
         )
         return False
     print(
-        f"[{format_time(state['t'])}] {action} {plane['code']} "
+        f"[{timestamp}] {action} {plane['code']} "
         f"({plane['state']}, fuel={plane['fuel']:.0f}s)",
         flush=True,
     )
@@ -876,10 +925,104 @@ def play_run(page, airport: str, poll_ms: int, agent: DQNAgent) -> dict:
         page.wait_for_timeout(poll_ms)
 
 
+def play_parallel_runs(runs: list[dict], agent: DQNAgent) -> list[dict]:
+    active_runs = list(runs)
+    while active_runs:
+        for run in active_runs[:]:
+            poll_started = time.monotonic()
+            if poll_started < run["next_poll_at"]:
+                continue
+            state = snapshot(run["page"])
+            run["next_poll_at"] = poll_started + run["poll_ms"] / 1000.0
+            if state["airportId"] != run["airport"]:
+                raise RuntimeError(
+                    f"Expected airport {run['airport']}, got {state['airportId']} "
+                    f"from game {run['index'] + 1}."
+                )
+            if state["over"] is not None:
+                if run["pending"] is not None:
+                    terminal_features = np.empty((0, FEATURE_SIZE), dtype=np.float32)
+                    remember_transition(agent, run["pending"], state, terminal_features, True)
+                    run["pending"] = None
+                    for _ in range(8):
+                        agent.train_step()
+                run["final"] = state
+                active_runs.remove(run)
+                continue
+
+            if state["t"] - run["last_decision_time"] >= DECISION_INTERVAL:
+                actions = candidate_actions(state, agent.reward_rate)
+                candidate_features = np.stack([action["features"] for action in actions])
+                if run["pending"] is not None:
+                    remember_transition(agent, run["pending"], state, candidate_features, False)
+                    run["pending"] = None
+
+                priors = np.asarray(
+                    [action["prior"] * 1.5 for action in actions],
+                    dtype=np.float32,
+                )
+                action_index = agent.choose_action(candidate_features, priors)
+                action = actions[action_index]
+                accepted = True
+                if action["type"] != "wait":
+                    accepted = send_command(
+                        run["page"],
+                        state,
+                        action["method"],
+                        action["plane"],
+                        action["target"],
+                        action["label"],
+                        run_label=f"game {run['index'] + 1}",
+                    )
+                if accepted:
+                    run["pending"] = {
+                        "candidate_features": candidate_features,
+                        "action_index": action_index,
+                        "score": state["stats"]["score"],
+                        "time": state["t"],
+                    }
+                else:
+                    agent.remember(
+                        candidate_features,
+                        action_index,
+                        -1.0,
+                        candidate_features,
+                        False,
+                        0.1,
+                    )
+                    agent.train_step()
+                run["last_decision_time"] = state["t"]
+
+            if state["t"] >= run["next_report"]:
+                score_rate = state["stats"]["score"] * 60.0 / max(1.0, state["t"])
+                print(
+                    f"[game {run['index'] + 1} {format_time(state['t'])}] "
+                    f"score={state['stats']['score']} aircraft={len(state['planes'])} "
+                    f"gates-in-use={sum(not gate['free'] for gate in state['gates'])} "
+                    f"rate={score_rate:.1f}/min",
+                    flush=True,
+                )
+                run["next_report"] = state["t"] + 30
+
+        if active_runs:
+            next_poll = min(run["next_poll_at"] for run in active_runs)
+            wait_ms = max(1, int((next_poll - time.monotonic()) * 1000))
+            active_runs[0]["page"].wait_for_timeout(wait_ms)
+
+    return [run["final"] for run in runs]
+
+
 def main() -> None:
     args = parse_args()
     chooser = random.SystemRandom()
-    airport, episode_seed = choose_episode_settings(args.airport, args.seed, chooser)
+    game_settings = build_game_settings(
+        args.airport,
+        args.seed,
+        args.speed,
+        args.poll_ms,
+        args.parallel_games,
+        chooser,
+    )
     if not args.fresh and args.weights.is_file():
         agent = DQNAgent.load(args.weights, seed=args.seed)
         print(f"Loaded DQN weights from {args.weights}", flush=True)
@@ -891,7 +1034,6 @@ def main() -> None:
             print(f"No checkpoint at {args.weights}; starting with fresh DQN weights.", flush=True)
 
     blocked_uploads = 0
-    url = f"{LOCAL_BASE_URL}/?{urlencode({'airport': airport, 'seed': episode_seed})}"
 
     with sync_playwright() as playwright:
         try:
@@ -906,14 +1048,6 @@ def main() -> None:
             ) from error
 
         try:
-            if args.headed:
-                context = browser.new_context(no_viewport=True)
-            else:
-                context = browser.new_context(
-                    viewport={"width": 1600, "height": 1000},
-                    screen={"width": 1600, "height": 1000},
-                )
-
             def guard_score_upload(route) -> None:
                 nonlocal blocked_uploads
                 request_url = urlsplit(route.request.url)
@@ -930,73 +1064,151 @@ def main() -> None:
                 else:
                     route.continue_()
 
-            context.route("**/*", guard_score_upload)
-            page = context.new_page()
-            try:
-                page.goto(url, wait_until="domcontentloaded", timeout=15_000)
-            except PlaywrightError as error:
-                raise SystemExit(
-                    f"Could not load {LOCAL_BASE_URL}. Start the local app with "
-                    "`pnpm dev` or `npm run dev`."
-                ) from error
+            runs = []
+            for index, settings in enumerate(game_settings):
+                airport = settings["airport"]
+                episode_seed = settings["seed"]
+                speed = settings["speed"]
+                poll_ms = settings["poll_ms"]
+                if args.headed:
+                    context = browser.new_context(no_viewport=True)
+                else:
+                    context = browser.new_context(
+                        viewport={"width": 1600, "height": 1000},
+                        screen={"width": 1600, "height": 1000},
+                    )
+                context.route("**/*", guard_score_upload)
+                page = context.new_page()
+                url = f"{LOCAL_BASE_URL}/?{urlencode({'airport': airport, 'seed': episode_seed})}"
+                try:
+                    page.goto(url, wait_until="domcontentloaded", timeout=15_000)
+                except PlaywrightError as error:
+                    raise SystemExit(
+                        f"Could not load {LOCAL_BASE_URL}. Start the local app with "
+                        "`pnpm dev` or `npm run dev`."
+                    ) from error
 
-            try:
-                page.wait_for_function(
-                    "() => window.__sim && window.__scene",
-                    timeout=30_000,
+                try:
+                    page.wait_for_function(
+                        "() => window.__sim && window.__scene",
+                        timeout=30_000,
+                    )
+                except PlaywrightTimeoutError as error:
+                    raise SystemExit(
+                        "The game simulation hook did not appear. Confirm the Vite development "
+                        "server is running and open the local app, not a production build."
+                    ) from error
+
+                for _ in range(speed - 1):
+                    page.keyboard.press("f")
+
+                actual_speed = page.evaluate("window.__scene.speed")
+                if actual_speed != speed:
+                    raise RuntimeError(
+                        f"Could not set game speed to {speed}x (actual: {actual_speed}x)."
+                    )
+
+                if args.parallel_games > 1:
+                    page.keyboard.press("Space")
+                    try:
+                        page.wait_for_function(
+                            "() => window.__scene && window.__scene.paused === true",
+                            timeout=5_000,
+                        )
+                    except PlaywrightTimeoutError as error:
+                        raise RuntimeError(
+                            f"Could not pause game {index + 1} while preparing parallel runs."
+                        ) from error
+
+                runs.append(
+                    {
+                        "page": page,
+                        "context": context,
+                        "airport": airport,
+                        "seed": episode_seed,
+                        "speed": speed,
+                        "poll_ms": poll_ms,
+                        "next_poll_at": time.monotonic(),
+                        "index": index,
+                        "last_decision_time": -DECISION_INTERVAL,
+                        "next_report": 30,
+                        "pending": None,
+                    }
                 )
-            except PlaywrightTimeoutError as error:
-                raise SystemExit(
-                    "The game simulation hook did not appear. Confirm the Vite development "
-                    "server is running and open the local app, not a production build."
-                ) from error
+                if args.parallel_games == 1:
+                    print(
+                        f"Playing {airport} locally at {speed}x "
+                        f"(seed {episode_seed}, poll {poll_ms}ms). "
+                        "Shared leaderboard uploads are blocked.",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[game {index + 1}/{args.parallel_games}] Ready: {airport} "
+                        f"at {speed}x (seed {episode_seed}, poll {poll_ms}ms).",
+                        flush=True,
+                    )
 
-            for _ in range(args.speed - 1):
-                page.keyboard.press("f")
+            if args.parallel_games == 1:
+                runs[0]["final"] = play_run(
+                    runs[0]["page"],
+                    runs[0]["airport"],
+                    runs[0]["poll_ms"],
+                    agent,
+                )
+            else:
+                print(
+                    f"Training {args.parallel_games} games concurrently in headless mode "
+                    "with one shared DQN.",
+                    flush=True,
+                )
+                for run in runs:
+                    run["page"].keyboard.press("Space")
+                finals = play_parallel_runs(runs, agent)
+                for run, final in zip(runs, finals):
+                    run["final"] = final
 
-            actual_speed = page.evaluate("window.__scene.speed")
-            if actual_speed != args.speed:
-                raise RuntimeError(
-                    f"Could not set game speed to {args.speed}x (actual: {actual_speed}x)."
+            for run in runs:
+                page = run["page"]
+                try:
+                    page.wait_for_function(
+                        "() => window.__scene && window.__scene.scene.isActive('gameover')",
+                        timeout=60_000,
+                    )
+                except PlaywrightTimeoutError as error:
+                    raise RuntimeError(
+                        "The simulation ended, but the game's results scene did not open."
+                    ) from error
+                page.wait_for_timeout(500)
+                final = snapshot(page)
+                run["final"] = final
+                stats = final["stats"]
+                episode_rate = agent.finish_episode(stats["score"], final["t"])
+                prefix = (
+                    f"[game {run['index'] + 1}/{args.parallel_games}] "
+                    if args.parallel_games > 1
+                    else ""
+                )
+                print(
+                    f"{prefix}Run ended at {format_time(final['t'])}: "
+                    f"{final['over']['reason']} — {final['over']['text']}",
+                    flush=True,
+                )
+                print(
+                    f"{prefix}Score: {stats['score']} | landings: {stats['landings']} | "
+                    f"departures: {stats['departures']} | "
+                    f"cancellations: {stats['cancellations']} | "
+                    f"go-arounds: {stats['goArounds']} | peak traffic: {stats['peakTraffic']}",
+                    flush=True,
+                )
+                print(
+                    f"{prefix}Score rate: {episode_rate:.2f}/sim-minute | "
+                    f"rolling rate: {agent.reward_rate:.2f}/sim-minute | "
+                    f"episodes: {agent.episodes} | epsilon: {agent.epsilon:.3f}",
+                    flush=True,
                 )
 
-            print(
-                f"Playing {airport} locally at {args.speed}x (seed {episode_seed}). "
-                "Shared leaderboard uploads are blocked.",
-                flush=True,
-            )
-            final = play_run(page, airport, args.poll_ms, agent)
-            try:
-                page.wait_for_function(
-                    "() => window.__scene && window.__scene.scene.isActive('gameover')",
-                    timeout=60_000,
-                )
-            except PlaywrightTimeoutError as error:
-                raise RuntimeError(
-                    "The simulation ended, but the game's results scene did not open."
-                ) from error
-            page.wait_for_timeout(500)
-            final = snapshot(page)
-            stats = final["stats"]
-            episode_rate = agent.finish_episode(stats["score"], final["t"])
             agent.save(args.weights)
-            print(
-                f"Run ended at {format_time(final['t'])}: "
-                f"{final['over']['reason']} — {final['over']['text']}",
-                flush=True,
-            )
-            print(
-                f"Score: {stats['score']} | landings: {stats['landings']} | "
-                f"departures: {stats['departures']} | cancellations: {stats['cancellations']} | "
-                f"go-arounds: {stats['goArounds']} | peak traffic: {stats['peakTraffic']}",
-                flush=True,
-            )
-            print(
-                f"Score rate: {episode_rate:.2f}/sim-minute | "
-                f"rolling rate: {agent.reward_rate:.2f}/sim-minute | "
-                f"episodes: {agent.episodes} | epsilon: {agent.epsilon:.3f}",
-                flush=True,
-            )
             print(f"Saved DQN weights to {args.weights}", flush=True)
             if blocked_uploads == 0:
                 print("No score POST was attempted; no leaderboard upload was made.", flush=True)

@@ -1,7 +1,11 @@
+from contextlib import redirect_stderr
+from io import StringIO
 import random
 from pathlib import Path
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -9,9 +13,12 @@ from scripts.dqn_agent import DQNAgent
 from scripts.play_tiny_tarmac import (
     AIRPORTS,
     FEATURE_SIZE,
+    build_game_settings,
     candidate_actions,
     choose_episode_settings,
     encode_candidate,
+    parse_args,
+    play_parallel_runs,
 )
 
 
@@ -59,6 +66,113 @@ class DQNAgentTests(unittest.TestCase):
         airport, generated_seed = choose_episode_settings("chennai", None, rng)
         self.assertEqual(airport, "chennai")
         self.assertGreaterEqual(generated_seed, 1)
+
+    def test_parallel_games_require_positive_count_and_headless_mode(self):
+        self.assertEqual(parse_args(["-m", "3"]).parallel_games, 3)
+        self.assertTrue(parse_args(["-m", "1", "--headed"]).headed)
+
+        invalid_options = (
+            ["-m", "0"],
+            ["-m", "2", "--headed"],
+        )
+        for options in invalid_options:
+            with self.subTest(options=options), redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    parse_args(options)
+                self.assertEqual(error.exception.code, 2)
+
+    def test_parallel_worker_settings_randomize_and_respect_overrides(self):
+        rng = random.Random(42)
+        settings = build_game_settings("random", 424242, None, None, 4, rng)
+
+        self.assertEqual([game["seed"] for game in settings], [424242, 424243, 424244, 424245])
+        for game in settings:
+            self.assertIn(game["airport"], AIRPORTS)
+            self.assertIn(game["speed"], (1, 2, 3, 4))
+            self.assertGreaterEqual(game["poll_ms"], 20)
+            self.assertLessEqual(game["poll_ms"], 100)
+
+        fixed = build_game_settings(
+            "queenstown",
+            900,
+            4,
+            60,
+            2,
+            random.Random(8),
+        )
+        self.assertEqual(
+            [(game["airport"], game["seed"], game["speed"], game["poll_ms"]) for game in fixed],
+            [("queenstown", 900, 4, 60), ("queenstown", 901, 4, 60)],
+        )
+
+        single = build_game_settings("queenstown", None, None, None, 1, random.Random(3))
+        self.assertEqual((single[0]["speed"], single[0]["poll_ms"]), (1, 100))
+
+    def test_parallel_runs_train_one_shared_agent_across_games(self):
+        class FakePage:
+            def __init__(self, index):
+                self.index = index
+                self.read_count = 0
+
+            def wait_for_timeout(self, timeout_ms):
+                time.sleep(timeout_ms / 1000.0)
+
+        pages = [FakePage(0), FakePage(1)]
+        states = [
+            [
+                {"airportId": "queenstown", "t": 0.0, "over": None, "stats": {"score": 0}},
+                {
+                    "airportId": "queenstown",
+                    "t": 1.0,
+                    "over": {"cause": "test"},
+                    "stats": {"score": 2},
+                },
+            ],
+            [
+                {"airportId": "tokyo", "t": 0.0, "over": None, "stats": {"score": 0}},
+                {
+                    "airportId": "tokyo",
+                    "t": 1.0,
+                    "over": {"cause": "test"},
+                    "stats": {"score": 3},
+                },
+            ],
+        ]
+
+        def fake_snapshot(page):
+            state = states[page.index][page.read_count]
+            page.read_count += 1
+            return state
+
+        runs = [
+            {
+                "page": page,
+                "airport": airport,
+                "index": index,
+                "last_decision_time": -0.5,
+                "next_report": 30,
+                "next_poll_at": 0.0,
+                "poll_ms": 20,
+                "pending": None,
+            }
+            for index, (page, airport) in enumerate(zip(pages, ("queenstown", "tokyo")))
+        ]
+        wait_action = {
+            "type": "wait",
+            "features": np.zeros(FEATURE_SIZE, dtype=np.float32),
+            "prior": 0.0,
+        }
+        agent = DQNAgent(FEATURE_SIZE, seed=3)
+
+        with (
+            patch("scripts.play_tiny_tarmac.snapshot", side_effect=fake_snapshot),
+            patch("scripts.play_tiny_tarmac.candidate_actions", return_value=[wait_action]),
+        ):
+            finals = play_parallel_runs(runs, agent)
+
+        self.assertEqual([final["stats"]["score"] for final in finals], [2, 3])
+        self.assertEqual(agent.decisions, 2)
+        self.assertEqual(len(agent.memory), 2)
 
     def test_wait_action_has_fixed_finite_feature_vector(self):
         state = {
@@ -149,6 +263,15 @@ class DQNAgentTests(unittest.TestCase):
             [("p1", "h1")],
         )
 
+        for low_fuel in (10.0, 9.0):
+            state["planes"] = [{**approaching, "fuel": low_fuel}]
+            actions = candidate_actions(state, reward_rate=6.0)
+            self.assertFalse(
+                any(action["type"] == "hold" for action in actions),
+                f"fuel={low_fuel}",
+            )
+
+        state["planes"] = [approaching]
         state["holds"] = [{**hold, "hasRoom": False}]
         actions = candidate_actions(state, reward_rate=6.0)
         self.assertFalse(any(action["type"] == "hold" for action in actions))

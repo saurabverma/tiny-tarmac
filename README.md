@@ -102,12 +102,26 @@ With `pnpm dev` (or `npm run dev`) running, start one training game:
 python scripts/play_tiny_tarmac.py --headed
 ```
 
+For faster headless training, run multiple game environments concurrently:
+
+```bash
+python scripts/play_tiny_tarmac.py -m 4
+```
+
+`-m N` is an alias for `--parallel-games N`. Parallel games share one DQN and replay
+buffer, then save one checkpoint after all episodes finish. By default, each worker
+randomizes its airport, speed (1x–4x), and poll interval (20–100ms). Explicit `-a`, `-s`,
+or `-p` values apply to every worker; single-game defaults remain 1x and 100ms. A
+supplied `--seed S` gives workers seeds `S`, `S+1`, and so on. Parallel mode cannot be
+combined with `--headed`.
+
 The bot saves weights to `weights/tiny_tarmac_dqn.npz` after the run and automatically
 loads them next time. Use `--fresh` to start with new weights, `--weights PATH` to
 choose a checkpoint, or `--airport chennai --seed 424242` for a repeatable airport and
 traffic sequence. `--airport` accepts all ten airport IDs or `random` (the default).
 `--headed` opens Chromium maximized with browser controls visible; omit it to run the
 browser in the background. The game fits the whole map to the available viewport.
+The bot does not offer Hold when a plane has 10 seconds of fuel or less.
 `-s` accepts speeds `1` through `4`, and `-p` sets the polling interval in milliseconds.
 
 Built with [Phaser 3](https://phaser.io), TypeScript, and Vite. The flight simulation is
