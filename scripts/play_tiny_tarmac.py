@@ -283,22 +283,18 @@ def snapshot(page) -> dict:
 
 
 def set_game_speed(page, speed: int) -> None:
-    for target_speed in range(2, speed + 1):
-        page.keyboard.press("f")
-        try:
-            page.wait_for_function(
-                "(targetSpeed) => window.__scene && window.__scene.speed === targetSpeed",
-                arg=target_speed,
-                timeout=5_000,
-            )
-        except PlaywrightTimeoutError as error:
-            actual_speed = page.evaluate(
-                "() => window.__scene && window.__scene.speed"
-            )
-            raise RuntimeError(
-                f"Could not set game speed to {target_speed}x "
-                f"(actual: {actual_speed}x)."
-            ) from error
+    page.evaluate(
+        """(requestedSpeed) => {
+          if (!window.__scene) throw new Error("The development game scene is unavailable.");
+          window.__scene.speed = requestedSpeed;
+        }""",
+        speed,
+    )
+    actual_speed = page.evaluate("() => window.__scene && window.__scene.speed")
+    if actual_speed != speed:
+        raise RuntimeError(
+            f"Could not set game speed to {speed}x (actual: {actual_speed}x)."
+        )
 
 
 def configure_parallel_game(page, speed: int) -> None:
@@ -759,7 +755,21 @@ def encode_candidate(state: dict, candidate: dict, reward_rate: float) -> np.nda
         )
 
     if runway is None:
-        features.extend([0.0] * 9)
+        # Eligible runway actions never use a closed runway; reuse that slot to
+        # distinguish a hold that aborts an active approach.
+        features.extend(
+            [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                float(plane is not None and plane["state"] == "ON_APPROACH"),
+                float(candidate.get("approachAbortRequired", False)),
+                0.0,
+                0.0,
+            ]
+        )
     else:
         active_on_runway = sum(
             item["runwayId"] == runway["id"] and item["state"] in RUNWAY_USE_STATES
@@ -814,6 +824,8 @@ def candidate_prior(state: dict, candidate: dict) -> float:
         ready_age = max(0.0, state["t"] - plane["readySince"])
         return 0.6 + 0.7 * float(plane["vip"]) + min(ready_age / 75.0, 1.0) * 0.4
     if candidate["type"] == "hold":
+        if plane["state"] == "ON_APPROACH":
+            return 2.0 if candidate.get("approachAbortRequired") else -1.5
         return -0.5
     return -1.5
 
@@ -837,10 +849,30 @@ def candidate_actions(state: dict, reward_rate: float) -> list[dict]:
                     }
                 )
 
-        if (
-            plane["fuel"] > HOLD_FUEL_FLOOR
-            and plane["state"] in {"INBOUND", "ORBITING", "ON_APPROACH"}
-        ):
+        approach_abort_required = False
+        if plane["state"] == "ON_APPROACH":
+            assigned_runway = next(
+                (
+                    runway
+                    for runway in state["runways"]
+                    if runway["id"] == plane["runwayId"]
+                ),
+                None,
+            )
+            approach_is_safe = (
+                assigned_runway is not None
+                and not assigned_runway["closed"]
+                and runway_slot_is_safe(state, plane, assigned_runway, "land")
+            )
+            if approach_is_safe:
+                continue
+            approach_abort_required = True
+
+        if plane["fuel"] > HOLD_FUEL_FLOOR and plane["state"] in {
+            "INBOUND",
+            "ORBITING",
+            "ON_APPROACH",
+        }:
             for hold in state["holds"]:
                 if hold["hasRoom"]:
                     actions.append(
@@ -849,6 +881,7 @@ def candidate_actions(state: dict, reward_rate: float) -> list[dict]:
                             "method": "commandHold",
                             "plane": plane,
                             "target": hold,
+                            "approachAbortRequired": approach_abort_required,
                             "label": f"Hold at {hold['id']}",
                         }
                     )

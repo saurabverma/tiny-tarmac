@@ -12,7 +12,7 @@ import numpy as np
 
 class DQNAgent:
     FORMAT_VERSION = 1
-    REPLAY_FORMAT_VERSION = 1
+    REPLAY_FORMAT_VERSION = 2
 
     def __init__(
         self,
@@ -275,7 +275,7 @@ class DQNAgent:
     def load_replay(self, path: Path) -> int:
         with np.load(Path(path), allow_pickle=False) as checkpoint:
             version = int(checkpoint["format_version"])
-            if version != self.REPLAY_FORMAT_VERSION:
+            if version not in (1, self.REPLAY_FORMAT_VERSION):
                 raise ValueError(f"Unsupported DQN replay format version: {version}.")
             feature_size = int(checkpoint["feature_size"])
             if feature_size != self.feature_size:

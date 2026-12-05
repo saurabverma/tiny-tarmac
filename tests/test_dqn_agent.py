@@ -14,6 +14,7 @@ from scripts.play_tiny_tarmac import (
     AIRPORTS,
     FEATURE_SIZE,
     build_game_settings,
+    candidate_prior,
     candidate_actions,
     choose_episode_settings,
     encode_candidate,
@@ -294,6 +295,59 @@ class DQNAgentTests(unittest.TestCase):
         self.assertEqual(features.shape, (FEATURE_SIZE,))
         self.assertTrue(np.all(np.isfinite(features)))
 
+    def test_on_approach_hold_is_distinguished_in_reserved_feature(self):
+        plane = {
+            "id": "p1",
+            "state": "ON_APPROACH",
+            "cls": "small",
+            "x": 400.0,
+            "y": 500.0,
+            "fuel": 80.0,
+            "maxFuel": 85.0,
+            "emergency": False,
+            "vip": False,
+            "radius": 12.0,
+            "approachSpeed": 72.0,
+            "climbSpeed": 105.0,
+        }
+        state = {
+            "airportId": "chennai",
+            "t": 0.0,
+            "fogActive": False,
+            "stats": {"score": 0, "peakTraffic": 0},
+            "planes": [plane],
+            "gates": [{"free": True}],
+            "runways": [],
+            "holds": [],
+        }
+        hold_action = {
+            "type": "hold",
+            "plane": plane,
+            "target": {"x": 300.0, "y": 300.0, "members": 0, "capacity": 2},
+            "approachAbortRequired": True,
+        }
+
+        features = encode_candidate(state, hold_action, reward_rate=6.0)
+        approach_abort_slot = 10 + 12 + 4 + 4 + 3 + 10 + 5
+        unsafe_approach_slot = approach_abort_slot + 1
+
+        self.assertEqual(features.shape, (FEATURE_SIZE,))
+        self.assertEqual(features[approach_abort_slot], 1.0)
+        self.assertEqual(features[unsafe_approach_slot], 1.0)
+
+    def test_approach_hold_prior_matches_wait_instead_of_favoring_hold(self):
+        approach = {"state": "ON_APPROACH"}
+        inbound = {"state": "INBOUND"}
+
+        self.assertEqual(
+            candidate_prior({}, {"type": "hold", "plane": approach}),
+            candidate_prior({}, {"type": "wait"}),
+        )
+        self.assertGreater(
+            candidate_prior({}, {"type": "hold", "plane": inbound}),
+            candidate_prior({}, {"type": "hold", "plane": approach}),
+        )
+
     def test_candidate_builder_masks_closed_runways_and_offers_approach_hold(self):
         plane = {
             "id": "p1",
@@ -359,11 +413,24 @@ class DQNAgentTests(unittest.TestCase):
         state["holds"] = [hold]
         actions = candidate_actions(state, reward_rate=6.0)
         hold_actions = [action for action in actions if action["type"] == "hold"]
+        self.assertFalse(hold_actions)
+        self.assertTrue(any(action["type"] == "wait" for action in actions))
+
+        conflicting_approach = {**approaching, "id": "p2"}
+        state["planes"] = [approaching, conflicting_approach]
+        actions = candidate_actions(state, reward_rate=6.0)
+        hold_actions = [
+            action
+            for action in actions
+            if action["type"] == "hold" and action["plane"]["id"] == "p1"
+        ]
 
         self.assertEqual(
             [(action["plane"]["id"], action["target"]["id"]) for action in hold_actions],
             [("p1", "h1")],
         )
+        self.assertTrue(hold_actions[0]["approachAbortRequired"])
+        self.assertGreater(candidate_prior(state, hold_actions[0]), -1.5)
 
         for low_fuel in (10.0, 9.0):
             state["planes"] = [{**approaching, "fuel": low_fuel}]

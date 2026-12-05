@@ -1,7 +1,6 @@
 import unittest
 
 from scripts.play_tiny_tarmac import (
-    PlaywrightTimeoutError,
     configure_parallel_game,
     format_game_hook_timeout,
     runway_slot_is_safe,
@@ -9,57 +8,32 @@ from scripts.play_tiny_tarmac import (
 )
 
 
-class FakeKeyboard:
-    def __init__(self, page):
-        self.page = page
-        self.presses = 0
-
-    def press(self, key):
-        self.page.assertEqual(key, "f")
-        self.presses += 1
-
-
 class FakeSpeedPage:
-    def __init__(self, test_case, fail_at=None):
-        self.test_case = test_case
+    def __init__(self, actual_speed=None):
         self.speed = 1
-        self.fail_at = fail_at
-        self.keyboard = FakeKeyboard(self)
-        self.waited_for = []
+        self.actual_speed = actual_speed
 
-    def assertEqual(self, first, second):
-        self.test_case.assertEqual(first, second)
-
-    def wait_for_function(self, _expression, *, arg, timeout):
-        self.test_case.assertEqual(timeout, 5_000)
-        self.waited_for.append(arg)
-        if arg == self.fail_at:
-            raise PlaywrightTimeoutError("timed out")
-        self.speed = arg
-
-    def evaluate(self, _expression):
+    def evaluate(self, _expression, requested_speed=None):
+        if requested_speed is not None:
+            self.speed = self.actual_speed or requested_speed
+            return
         return self.speed
 
-
 class GameSpeedTests(unittest.TestCase):
-    def test_waits_for_each_increment_to_reach_requested_speed(self):
-        page = FakeSpeedPage(self)
+    def test_sets_requested_speed_exactly(self):
+        page = FakeSpeedPage()
 
         set_game_speed(page, 4)
 
-        self.assertEqual(page.waited_for, [2, 3, 4])
-        self.assertEqual(page.keyboard.presses, 3)
         self.assertEqual(page.speed, 4)
 
-    def test_raises_with_actual_speed_when_increment_times_out(self):
-        page = FakeSpeedPage(self, fail_at=3)
+    def test_raises_when_scene_does_not_accept_requested_speed(self):
+        page = FakeSpeedPage(actual_speed=2)
 
         with self.assertRaisesRegex(
-            RuntimeError, r"Could not set game speed to 3x \(actual: 2x\)"
+            RuntimeError, r"Could not set game speed to 4x \(actual: 2x\)"
         ):
             set_game_speed(page, 4)
-
-        self.assertEqual(page.keyboard.presses, 2)
 
 
 class ParallelGameConfigurationTests(unittest.TestCase):
