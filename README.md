@@ -74,6 +74,8 @@ The map edge does not forgive.
 
 ## Development
 
+Requires Node.js 26 or newer.
+
 ```bash
 npm install
 npm run dev      # dev server on http://localhost:5199

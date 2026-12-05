@@ -1,6 +1,63 @@
 import unittest
 
-from scripts.play_tiny_tarmac import runway_slot_is_safe
+from scripts.play_tiny_tarmac import (
+    PlaywrightTimeoutError,
+    runway_slot_is_safe,
+    set_game_speed,
+)
+
+
+class FakeKeyboard:
+    def __init__(self, page):
+        self.page = page
+        self.presses = 0
+
+    def press(self, key):
+        self.page.assertEqual(key, "f")
+        self.presses += 1
+
+
+class FakeSpeedPage:
+    def __init__(self, test_case, fail_at=None):
+        self.test_case = test_case
+        self.speed = 1
+        self.fail_at = fail_at
+        self.keyboard = FakeKeyboard(self)
+        self.waited_for = []
+
+    def assertEqual(self, first, second):
+        self.test_case.assertEqual(first, second)
+
+    def wait_for_function(self, _expression, *, arg, timeout):
+        self.test_case.assertEqual(timeout, 5_000)
+        self.waited_for.append(arg)
+        if arg == self.fail_at:
+            raise PlaywrightTimeoutError("timed out")
+        self.speed = arg
+
+    def evaluate(self, _expression):
+        return self.speed
+
+
+class GameSpeedTests(unittest.TestCase):
+    def test_waits_for_each_increment_to_reach_requested_speed(self):
+        page = FakeSpeedPage(self)
+
+        set_game_speed(page, 4)
+
+        self.assertEqual(page.waited_for, [2, 3, 4])
+        self.assertEqual(page.keyboard.presses, 3)
+        self.assertEqual(page.speed, 4)
+
+    def test_raises_with_actual_speed_when_increment_times_out(self):
+        page = FakeSpeedPage(self, fail_at=3)
+
+        with self.assertRaisesRegex(
+            RuntimeError, r"Could not set game speed to 3x \(actual: 2x\)"
+        ):
+            set_game_speed(page, 4)
+
+        self.assertEqual(page.keyboard.presses, 2)
 
 
 def make_runway(runway_id, y, conflicts=None):

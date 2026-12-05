@@ -267,6 +267,25 @@ def snapshot(page) -> dict:
     return state
 
 
+def set_game_speed(page, speed: int) -> None:
+    for target_speed in range(2, speed + 1):
+        page.keyboard.press("f")
+        try:
+            page.wait_for_function(
+                "(targetSpeed) => window.__scene && window.__scene.speed === targetSpeed",
+                arg=target_speed,
+                timeout=5_000,
+            )
+        except PlaywrightTimeoutError as error:
+            actual_speed = page.evaluate(
+                "() => window.__scene && window.__scene.speed"
+            )
+            raise RuntimeError(
+                f"Could not set game speed to {target_speed}x "
+                f"(actual: {actual_speed}x)."
+            ) from error
+
+
 def distance(a: dict, b: dict) -> float:
     return math.hypot(a["x"] - b["x"], a["y"] - b["y"])
 
@@ -1099,14 +1118,7 @@ def main() -> None:
                         "server is running and open the local app, not a production build."
                     ) from error
 
-                for _ in range(speed - 1):
-                    page.keyboard.press("f")
-
-                actual_speed = page.evaluate("window.__scene.speed")
-                if actual_speed != speed:
-                    raise RuntimeError(
-                        f"Could not set game speed to {speed}x (actual: {actual_speed}x)."
-                    )
+                set_game_speed(page, speed)
 
                 if args.parallel_games > 1:
                     page.keyboard.press("Space")
