@@ -2,6 +2,8 @@ import unittest
 
 from scripts.play_tiny_tarmac import (
     PlaywrightTimeoutError,
+    configure_parallel_game,
+    format_game_hook_timeout,
     runway_slot_is_safe,
     set_game_speed,
 )
@@ -58,6 +60,64 @@ class GameSpeedTests(unittest.TestCase):
             set_game_speed(page, 4)
 
         self.assertEqual(page.keyboard.presses, 2)
+
+
+class ParallelGameConfigurationTests(unittest.TestCase):
+    def test_sets_exact_speed_and_pauses_before_parallel_launch(self):
+        class FakePage:
+            def __init__(self):
+                self.scene = {"speed": 1, "paused": False}
+
+            def evaluate(self, expression, speed=None):
+                if speed is not None:
+                    self.scene["speed"] = speed
+                    self.scene["paused"] = True
+                    return
+                return self.scene["speed"]
+
+        page = FakePage()
+        configure_parallel_game(page, 4)
+
+        self.assertEqual(page.scene, {"speed": 4, "paused": True})
+
+    def test_reports_when_requested_speed_cannot_be_set(self):
+        class FakePage:
+            def evaluate(self, _expression, _speed=None):
+                return 2
+
+        with self.assertRaisesRegex(
+            RuntimeError, r"Could not configure parallel game speed to 4x \(actual: 2x\)"
+        ):
+            configure_parallel_game(FakePage(), 4)
+
+
+class GameHookTimeoutTests(unittest.TestCase):
+    def test_timeout_message_includes_game_identity_page_state_and_browser_events(self):
+        message = format_game_hook_timeout(
+            8,
+            10,
+            "losangeles",
+            12345,
+            '{"canvasCount": 1, "hasSimulationHook": false}',
+            ["page crashed", "request failed: /src/main.ts (net::ERR_ABORTED)"],
+        )
+
+        self.assertIn("game 8/10 (losangeles, seed 12345)", message)
+        self.assertIn('"hasSimulationHook": false', message)
+        self.assertIn("page crashed", message)
+        self.assertIn("request failed: /src/main.ts", message)
+
+    def test_timeout_message_says_when_no_browser_failures_were_observed(self):
+        message = format_game_hook_timeout(
+            3,
+            10,
+            "chennai",
+            987,
+            '{"readyState": "complete"}',
+            [],
+        )
+
+        self.assertIn("No browser page errors, crashes, or failed requests", message)
 
 
 def make_runway(runway_id, y, conflicts=None):

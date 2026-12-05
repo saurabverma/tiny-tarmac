@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import random
 import sys
@@ -284,6 +285,51 @@ def set_game_speed(page, speed: int) -> None:
                 f"Could not set game speed to {target_speed}x "
                 f"(actual: {actual_speed}x)."
             ) from error
+
+
+def configure_parallel_game(page, speed: int) -> None:
+    page.evaluate(
+        """(requestedSpeed) => {
+          if (!window.__scene) throw new Error("The development game scene is unavailable.");
+          window.__scene.paused = true;
+          window.__scene.speed = requestedSpeed;
+        }""",
+        speed,
+    )
+    actual_speed = page.evaluate("() => window.__scene && window.__scene.speed")
+    if actual_speed != speed:
+        raise RuntimeError(
+            f"Could not configure parallel game speed to {speed}x "
+            f"(actual: {actual_speed}x)."
+        )
+
+
+def format_game_hook_timeout(
+    game_number: int,
+    game_count: int,
+    airport: str,
+    seed: int,
+    page_state: str,
+    browser_events: list[str],
+) -> str:
+    message = (
+        f"The game simulation hook did not appear for game {game_number}/{game_count} "
+        f"({airport}, seed {seed}). Page state: {page_state}."
+    )
+    if browser_events:
+        message += " Browser events: " + " | ".join(browser_events[-5:])
+    else:
+        message += " No browser page errors, crashes, or failed requests were recorded."
+    message += (
+        " Confirm the Vite development server is running and open the local app, "
+        "not a production build."
+    )
+    return message
+
+
+def record_startup_event(events: list[str], message: str) -> None:
+    if len(events) < 50:
+        events.append(message[:500])
 
 
 def distance(a: dict, b: dict) -> float:
@@ -1098,7 +1144,39 @@ def main() -> None:
                     )
                 context.route("**/*", guard_score_upload)
                 page = context.new_page()
-                url = f"{LOCAL_BASE_URL}/?{urlencode({'airport': airport, 'seed': episode_seed})}"
+                startup_events = []
+                page.on(
+                    "pageerror",
+                    lambda error, events=startup_events: record_startup_event(
+                        events, f"page error: {error}"
+                    ),
+                )
+                page.on(
+                    "crash",
+                    lambda events=startup_events: record_startup_event(
+                        events, "page crashed"
+                    ),
+                )
+                page.on(
+                    "console",
+                    lambda message, events=startup_events: record_startup_event(
+                        events,
+                        f"console {message.type}: {message.text}"
+                    )
+                    if message.type in ("error", "warning")
+                    else None,
+                )
+                page.on(
+                    "requestfailed",
+                    lambda request, events=startup_events: record_startup_event(
+                        events,
+                        f"request failed: {request.url} ({request.failure})"
+                    ),
+                )
+                page_params = {"airport": airport, "seed": episode_seed}
+                if args.parallel_games > 1:
+                    page_params["botRenderer"] = "canvas"
+                url = f"{LOCAL_BASE_URL}/?{urlencode(page_params)}"
                 try:
                     page.goto(url, wait_until="domcontentloaded", timeout=15_000)
                 except PlaywrightError as error:
@@ -1113,24 +1191,37 @@ def main() -> None:
                         timeout=30_000,
                     )
                 except PlaywrightTimeoutError as error:
+                    try:
+                        page_state = json.dumps(
+                            page.evaluate(
+                                """() => ({
+                                  title: document.title,
+                                  readyState: document.readyState,
+                                  visibility: document.visibilityState,
+                                  canvasCount: document.querySelectorAll('canvas').length,
+                                  fontStatus: document.fonts.status,
+                                  hasSimulationHook: Boolean(window.__sim && window.__scene)
+                                })"""
+                            ),
+                            sort_keys=True,
+                        )
+                    except PlaywrightError as state_error:
+                        page_state = f"unavailable ({state_error})"
                     raise SystemExit(
-                        "The game simulation hook did not appear. Confirm the Vite development "
-                        "server is running and open the local app, not a production build."
+                        format_game_hook_timeout(
+                            index + 1,
+                            len(game_settings),
+                            airport,
+                            episode_seed,
+                            page_state,
+                            startup_events,
+                        )
                     ) from error
 
-                set_game_speed(page, speed)
-
                 if args.parallel_games > 1:
-                    page.keyboard.press("Space")
-                    try:
-                        page.wait_for_function(
-                            "() => window.__scene && window.__scene.paused === true",
-                            timeout=5_000,
-                        )
-                    except PlaywrightTimeoutError as error:
-                        raise RuntimeError(
-                            f"Could not pause game {index + 1} while preparing parallel runs."
-                        ) from error
+                    configure_parallel_game(page, speed)
+                else:
+                    set_game_speed(page, speed)
 
                 runs.append(
                     {
@@ -1175,7 +1266,7 @@ def main() -> None:
                     flush=True,
                 )
                 for run in runs:
-                    run["page"].keyboard.press("Space")
+                    run["page"].evaluate("() => { window.__scene.paused = false; }")
                 finals = play_parallel_runs(runs, agent)
                 for run, final in zip(runs, finals):
                     run["final"] = final

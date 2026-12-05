@@ -21,8 +21,12 @@ const textFactory = Phaser.GameObjects.GameObjectFactory.prototype.text;
     return textFactory.call(this, x, y, content ?? '', { resolution: DPR, ...style });
   };
 
+const isParallelBotPage =
+  import.meta.env.DEV &&
+  new URLSearchParams(window.location.search).get('botRenderer') === 'canvas';
+
 const config: Phaser.Types.Core.GameConfig = {
-  type: Phaser.AUTO,
+  type: isParallelBotPage ? Phaser.CANVAS : Phaser.AUTO,
   parent: 'app',
   width: WORLD.w * DPR,
   height: WORLD.h * DPR,
