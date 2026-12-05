@@ -12,6 +12,7 @@ import numpy as np
 
 class DQNAgent:
     FORMAT_VERSION = 1
+    REPLAY_FORMAT_VERSION = 1
 
     def __init__(
         self,
@@ -87,12 +88,12 @@ class DQNAgent:
         matrix = self._candidate_matrix(features)
         return self._forward(matrix, self.online)[0]
 
-    def choose_action(self, features, prior_scores=None) -> int:
+    def choose_action(self, features, prior_scores=None, *, explore: bool = True) -> int:
         matrix = self._candidate_matrix(features)
         if len(matrix) == 0:
             raise ValueError("At least one safe candidate action is required.")
 
-        if self.rng.random() < self.epsilon:
+        if explore and self.rng.random() < self.epsilon:
             action_index = int(self.rng.integers(len(matrix)))
         else:
             q_values = self._forward(matrix, self.online)[0]
@@ -103,8 +104,9 @@ class DQNAgent:
                 q_values = q_values + priors
             action_index = int(np.argmax(q_values))
 
-        self.epsilon = max(self.epsilon_min, self.epsilon * self.epsilon_decay)
-        self.decisions += 1
+        if explore:
+            self.epsilon = max(self.epsilon_min, self.epsilon * self.epsilon_decay)
+            self.decisions += 1
         return action_index
 
     def remember(
@@ -227,6 +229,103 @@ class DQNAgent:
         with temporary_path.open("wb") as stream:
             np.savez_compressed(stream, **payload)
         os.replace(temporary_path, path)
+
+    def save_replay(self, path: Path) -> None:
+        transitions = list(self.memory)
+        next_offsets = np.zeros(len(transitions) + 1, dtype=np.int64)
+        if transitions:
+            next_offsets[1:] = np.cumsum(
+                [len(transition[2]) for transition in transitions],
+                dtype=np.int64,
+            )
+            next_candidates = np.concatenate(
+                [transition[2] for transition in transitions if len(transition[2])],
+                axis=0,
+            ) if next_offsets[-1] else np.empty((0, self.feature_size), dtype=np.float32)
+            states = np.stack([transition[0] for transition in transitions]).astype(
+                np.float32
+            )
+        else:
+            next_candidates = np.empty((0, self.feature_size), dtype=np.float32)
+            states = np.empty((0, self.feature_size), dtype=np.float32)
+
+        payload = {
+            "format_version": np.asarray(self.REPLAY_FORMAT_VERSION, dtype=np.int32),
+            "feature_size": np.asarray(self.feature_size, dtype=np.int32),
+            "states": states,
+            "rewards": np.asarray(
+                [transition[1] for transition in transitions], dtype=np.float32
+            ),
+            "next_offsets": next_offsets,
+            "next_candidates": next_candidates,
+            "dones": np.asarray(
+                [transition[3] for transition in transitions], dtype=np.bool_
+            ),
+            "elapsed": np.asarray(
+                [transition[4] for transition in transitions], dtype=np.float32
+            ),
+        }
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path = path.with_suffix(path.suffix + ".tmp")
+        with temporary_path.open("wb") as stream:
+            np.savez_compressed(stream, **payload)
+        os.replace(temporary_path, path)
+
+    def load_replay(self, path: Path) -> int:
+        with np.load(Path(path), allow_pickle=False) as checkpoint:
+            version = int(checkpoint["format_version"])
+            if version != self.REPLAY_FORMAT_VERSION:
+                raise ValueError(f"Unsupported DQN replay format version: {version}.")
+            feature_size = int(checkpoint["feature_size"])
+            if feature_size != self.feature_size:
+                raise ValueError(
+                    f"Replay feature size {feature_size} does not match model "
+                    f"feature size {self.feature_size}."
+                )
+
+            states = np.asarray(checkpoint["states"], dtype=np.float32)
+            rewards = np.asarray(checkpoint["rewards"], dtype=np.float32)
+            next_offsets = np.asarray(checkpoint["next_offsets"], dtype=np.int64)
+            next_candidates = np.asarray(
+                checkpoint["next_candidates"], dtype=np.float32
+            )
+            dones = np.asarray(checkpoint["dones"], dtype=np.bool_)
+            elapsed = np.asarray(checkpoint["elapsed"], dtype=np.float32)
+
+        count = len(states)
+        if states.shape != (count, self.feature_size):
+            raise ValueError(f"Invalid replay states shape: {states.shape}.")
+        if next_candidates.ndim != 2 or next_candidates.shape[1] != self.feature_size:
+            raise ValueError(
+                f"Invalid replay next-candidates shape: {next_candidates.shape}."
+            )
+        if (
+            rewards.shape != (count,)
+            or dones.shape != (count,)
+            or elapsed.shape != (count,)
+            or next_offsets.shape != (count + 1,)
+            or next_offsets[0] != 0
+            or next_offsets[-1] != len(next_candidates)
+            or np.any(np.diff(next_offsets) < 0)
+        ):
+            raise ValueError("Replay checkpoint has inconsistent transition arrays.")
+
+        self.memory.clear()
+        start = max(0, count - self.memory.maxlen)
+        for index in range(start, count):
+            next_start = int(next_offsets[index])
+            next_end = int(next_offsets[index + 1])
+            self.memory.append(
+                (
+                    states[index].copy(),
+                    float(rewards[index]),
+                    next_candidates[next_start:next_end].copy(),
+                    bool(dones[index]),
+                    float(elapsed[index]),
+                )
+            )
+        return len(self.memory)
 
     @classmethod
     def load(cls, path: Path, seed: int | None = None) -> DQNAgent:

@@ -18,7 +18,9 @@ from scripts.play_tiny_tarmac import (
     choose_episode_settings,
     encode_candidate,
     parse_args,
+    play_run,
     play_parallel_runs,
+    replay_path_for,
 )
 
 
@@ -57,6 +59,59 @@ class DQNAgentTests(unittest.TestCase):
         self.assertAlmostEqual(loaded.epsilon, agent.epsilon, places=6)
         self.assertEqual(loaded.episodes, agent.episodes)
 
+    def test_replay_is_saved_separately_and_round_trips_ragged_candidates(self):
+        agent = DQNAgent(FEATURE_SIZE, seed=13)
+        first_state = np.ones((2, FEATURE_SIZE), dtype=np.float32)
+        first_next = np.full((3, FEATURE_SIZE), 2.0, dtype=np.float32)
+        second_state = np.full((1, FEATURE_SIZE), 3.0, dtype=np.float32)
+        agent.remember(first_state, 1, 2.5, first_next, False, 0.5)
+        agent.remember(
+            second_state,
+            0,
+            -1.0,
+            np.empty((0, FEATURE_SIZE), dtype=np.float32),
+            True,
+            1.25,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            model_path = Path(directory) / "agent.npz"
+            replay_path = replay_path_for(model_path)
+            agent.save(model_path)
+            agent.save_replay(replay_path)
+
+            with np.load(model_path, allow_pickle=False) as model:
+                self.assertNotIn("states", model.files)
+                self.assertNotIn("next_candidates", model.files)
+
+            loaded = DQNAgent.load(model_path)
+            self.assertEqual(len(loaded.memory), 0)
+            self.assertEqual(loaded.load_replay(replay_path), 2)
+
+        restored = list(loaded.memory)
+        np.testing.assert_array_equal(restored[0][0], first_state[1])
+        self.assertEqual(restored[0][1], 2.5)
+        np.testing.assert_array_equal(restored[0][2], first_next)
+        self.assertFalse(restored[0][3])
+        self.assertEqual(restored[0][4], 0.5)
+        np.testing.assert_array_equal(restored[1][0], second_state[0])
+        self.assertEqual(restored[1][1], -1.0)
+        self.assertEqual(restored[1][2].shape, (0, FEATURE_SIZE))
+        self.assertTrue(restored[1][3])
+        self.assertEqual(restored[1][4], 1.25)
+
+    def test_greedy_action_selection_does_not_change_training_counters(self):
+        agent = DQNAgent(feature_size=4, seed=21)
+        agent.epsilon = 0.4
+        features = np.ones((2, 4), dtype=np.float32)
+
+        first = agent.choose_action(features, explore=False)
+        second = agent.choose_action(features, explore=False)
+
+        self.assertEqual(first, second)
+        self.assertEqual(agent.epsilon, 0.4)
+        self.assertEqual(agent.decisions, 0)
+
     def test_airport_can_be_random_or_fixed_and_seed_can_be_replayed(self):
         rng = random.Random(123)
         random_airport, fixed_seed = choose_episode_settings("random", 424242, rng)
@@ -76,6 +131,17 @@ class DQNAgentTests(unittest.TestCase):
             ["-m", "2", "--headed"],
         )
         for options in invalid_options:
+            with self.subTest(options=options), redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    parse_args(options)
+                self.assertEqual(error.exception.code, 2)
+
+    def test_evaluation_requires_fixed_airport_and_seed(self):
+        self.assertEqual(
+            parse_args(["--eval", "--airport", "chennai", "--seed", "424242"]).seed,
+            424242,
+        )
+        for options in (["--eval"], ["--eval", "--airport", "chennai"]):
             with self.subTest(options=options), redirect_stderr(StringIO()):
                 with self.assertRaises(SystemExit) as error:
                     parse_args(options)
@@ -173,6 +239,42 @@ class DQNAgentTests(unittest.TestCase):
         self.assertEqual([final["stats"]["score"] for final in finals], [2, 3])
         self.assertEqual(agent.decisions, 2)
         self.assertEqual(len(agent.memory), 2)
+
+    def test_play_run_evaluation_does_not_train(self):
+        class FakePage:
+            def wait_for_timeout(self, _timeout_ms):
+                pass
+
+        states = [
+            {
+                "airportId": "queenstown",
+                "t": 0.0,
+                "over": None,
+                "stats": {"score": 0},
+            },
+            {
+                "airportId": "queenstown",
+                "t": 1.0,
+                "over": {"cause": "test"},
+                "stats": {"score": 1},
+            },
+        ]
+        wait_action = {
+            "type": "wait",
+            "features": np.zeros(FEATURE_SIZE, dtype=np.float32),
+            "prior": 0.0,
+        }
+        agent = DQNAgent(FEATURE_SIZE, seed=8)
+        with (
+            patch("scripts.play_tiny_tarmac.snapshot", side_effect=states),
+            patch("scripts.play_tiny_tarmac.candidate_actions", return_value=[wait_action]),
+        ):
+            result = play_run(FakePage(), "queenstown", 20, agent, train=False)
+
+        self.assertEqual(result["stats"]["score"], 1)
+        self.assertEqual(agent.decisions, 0)
+        self.assertEqual(agent.training_steps, 0)
+        self.assertEqual(len(agent.memory), 0)
 
     def test_wait_action_has_fixed_finite_feature_vector(self):
         state = {

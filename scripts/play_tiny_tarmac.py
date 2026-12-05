@@ -157,7 +157,7 @@ COMMAND_JS = """({method, planeId, targetId}) => {
 
 def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Train the Tiny Tarmac DQN on local game episode(s)."
+        description="Train or evaluate the Tiny Tarmac DQN on local game episode(s)."
     )
     parser.add_argument(
         "-a",
@@ -202,6 +202,11 @@ def parse_args(argv=None) -> argparse.Namespace:
         help="ignore existing checkpoint weights and start with a new model",
     )
     parser.add_argument(
+        "--eval",
+        action="store_true",
+        help="evaluate a checkpoint greedily on a fixed airport and seed without training",
+    )
+    parser.add_argument(
         "-m",
         "--parallel-games",
         type=int,
@@ -216,7 +221,16 @@ def parse_args(argv=None) -> argparse.Namespace:
         parser.error("--parallel-games must be at least 1")
     if args.parallel_games > 1 and args.headed:
         parser.error("--parallel-games greater than 1 is headless-only; remove --headed")
+    if args.eval and (args.airport == "random" or args.seed is None):
+        parser.error("--eval requires an explicit --airport and --seed")
+    if args.eval and (args.parallel_games > 1 or args.fresh):
+        parser.error("--eval cannot be combined with --parallel-games or --fresh")
     return args
+
+
+def replay_path_for(weights_path: Path) -> Path:
+    weights_path = Path(weights_path)
+    return weights_path.with_name(f"{weights_path.stem}.replay.npz")
 
 
 def choose_episode_settings(airport_option: str, seed_option: int | None, rng=None) -> tuple[str, int]:
@@ -920,7 +934,14 @@ def remember_transition(
     agent.train_step()
 
 
-def play_run(page, airport: str, poll_ms: int, agent: DQNAgent) -> dict:
+def play_run(
+    page,
+    airport: str,
+    poll_ms: int,
+    agent: DQNAgent,
+    *,
+    train: bool = True,
+) -> dict:
     next_report = 30
     last_decision_time = -DECISION_INTERVAL
     pending = None
@@ -931,7 +952,7 @@ def play_run(page, airport: str, poll_ms: int, agent: DQNAgent) -> dict:
                 f"Expected airport {airport}, got {state['airportId']} from the game."
             )
         if state["over"] is not None:
-            if pending is not None:
+            if train and pending is not None:
                 terminal_features = np.empty((0, FEATURE_SIZE), dtype=np.float32)
                 remember_transition(agent, pending, state, terminal_features, True)
                 for _ in range(8):
@@ -941,12 +962,16 @@ def play_run(page, airport: str, poll_ms: int, agent: DQNAgent) -> dict:
         if state["t"] - last_decision_time >= DECISION_INTERVAL:
             actions = candidate_actions(state, agent.reward_rate)
             candidate_features = np.stack([action["features"] for action in actions])
-            if pending is not None:
+            if train and pending is not None:
                 remember_transition(agent, pending, state, candidate_features, False)
-                pending = None
+            pending = None
 
             priors = np.asarray([action["prior"] * 1.5 for action in actions], dtype=np.float32)
-            action_index = agent.choose_action(candidate_features, priors)
+            action_index = agent.choose_action(
+                candidate_features,
+                priors,
+                explore=train,
+            )
             action = actions[action_index]
             accepted = True
             if action["type"] != "wait":
@@ -958,14 +983,14 @@ def play_run(page, airport: str, poll_ms: int, agent: DQNAgent) -> dict:
                     action["target"],
                     action["label"],
                 )
-            if accepted:
+            if train and accepted:
                 pending = {
                     "candidate_features": candidate_features,
                     "action_index": action_index,
                     "score": state["stats"]["score"],
                     "time": state["t"],
                 }
-            else:
+            elif train:
                 agent.remember(
                     candidate_features,
                     action_index,
@@ -1091,6 +1116,24 @@ def main() -> None:
     if not args.fresh and args.weights.is_file():
         agent = DQNAgent.load(args.weights, seed=args.seed)
         print(f"Loaded DQN weights from {args.weights}", flush=True)
+        if args.eval:
+            agent.epsilon = 0.0
+            agent.epsilon_min = 0.0
+        else:
+            replay_path = replay_path_for(args.weights)
+            if replay_path.is_file():
+                replay_size = agent.load_replay(replay_path)
+                print(
+                    f"Loaded {replay_size} replay experiences from {replay_path}",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"No training replay at {replay_path}; starting with an empty buffer.",
+                    flush=True,
+                )
+    elif args.eval:
+        raise SystemExit(f"Cannot evaluate; no model checkpoint at {args.weights}.")
     else:
         agent = DQNAgent(FEATURE_SIZE, seed=args.seed)
         if args.fresh:
@@ -1258,6 +1301,7 @@ def main() -> None:
                     runs[0]["airport"],
                     runs[0]["poll_ms"],
                     agent,
+                    train=not args.eval,
                 )
             else:
                 print(
@@ -1286,7 +1330,10 @@ def main() -> None:
                 final = snapshot(page)
                 run["final"] = final
                 stats = final["stats"]
-                episode_rate = agent.finish_episode(stats["score"], final["t"])
+                if args.eval:
+                    episode_rate = stats["score"] * 60.0 / max(1.0, final["t"])
+                else:
+                    episode_rate = agent.finish_episode(stats["score"], final["t"])
                 prefix = (
                     f"[game {run['index'] + 1}/{args.parallel_games}] "
                     if args.parallel_games > 1
@@ -1311,8 +1358,14 @@ def main() -> None:
                     flush=True,
                 )
 
-            agent.save(args.weights)
-            print(f"Saved DQN weights to {args.weights}", flush=True)
+            if args.eval:
+                print("Evaluation complete; checkpoint and training state were not changed.", flush=True)
+            else:
+                agent.save(args.weights)
+                replay_path = replay_path_for(args.weights)
+                agent.save_replay(replay_path)
+                print(f"Saved DQN weights to {args.weights}", flush=True)
+                print(f"Saved replay training state to {replay_path}", flush=True)
             if blocked_uploads == 0:
                 print("No score POST was attempted; no leaderboard upload was made.", flush=True)
             else:
