@@ -55,6 +55,8 @@ AIRSPACE_TIME_GAP = 8.0
 OUTBOUND_CLEAR_DISTANCE = 180.0
 DECISION_INTERVAL = 0.5
 FEATURE_SIZE = 56
+SCORE_RATE_REWARD_REFERENCE = 10.0
+TOTAL_SCORE_REWARD_REFERENCE = 100.0
 DEFAULT_WEIGHTS = Path(__file__).resolve().parents[1] / "weights" / "tiny_tarmac_dqn.npz"
 AIRPORTS = (
     "queenstown",
@@ -231,6 +233,19 @@ def parse_args(argv=None) -> argparse.Namespace:
 def replay_path_for(weights_path: Path) -> Path:
     weights_path = Path(weights_path)
     return weights_path.with_name(f"{weights_path.stem}.replay.npz")
+
+
+def should_persist_replay(parallel_games: int) -> bool:
+    return parallel_games > 1
+
+
+def episode_reward_potential(score: float, elapsed_seconds: float) -> float:
+    if elapsed_seconds < 0:
+        raise ValueError("elapsed_seconds cannot be negative.")
+    score_rate = score * 60.0 / elapsed_seconds if elapsed_seconds > 0 else 0.0
+    return 0.5 * (
+        score_rate / SCORE_RATE_REWARD_REFERENCE
+    ) + 0.5 * (score / TOTAL_SCORE_REWARD_REFERENCE)
 
 
 def choose_episode_settings(airport_option: str, seed_option: int | None, rng=None) -> tuple[str, int]:
@@ -953,9 +968,16 @@ def remember_transition(
     next_features: np.ndarray,
     done: bool,
 ) -> None:
+    previous_potential = episode_reward_potential(
+        pending["score"],
+        pending["time"],
+    )
+    next_potential = episode_reward_potential(
+        state["stats"]["score"],
+        state["t"],
+    )
     elapsed = max(0.0, state["t"] - pending["time"])
-    score_delta = state["stats"]["score"] - pending["score"]
-    reward = score_delta - agent.reward_rate * elapsed / 60.0
+    reward = next_potential - previous_potential
     agent.remember(
         pending["candidate_features"],
         pending["action_index"],
@@ -1152,7 +1174,7 @@ def main() -> None:
         if args.eval:
             agent.epsilon = 0.0
             agent.epsilon_min = 0.0
-        else:
+        elif should_persist_replay(args.parallel_games):
             replay_path = replay_path_for(args.weights)
             if replay_path.is_file():
                 replay_size = agent.load_replay(replay_path)
@@ -1395,10 +1417,11 @@ def main() -> None:
                 print("Evaluation complete; checkpoint and training state were not changed.", flush=True)
             else:
                 agent.save(args.weights)
-                replay_path = replay_path_for(args.weights)
-                agent.save_replay(replay_path)
                 print(f"Saved DQN weights to {args.weights}", flush=True)
-                print(f"Saved replay training state to {replay_path}", flush=True)
+                if should_persist_replay(args.parallel_games):
+                    replay_path = replay_path_for(args.weights)
+                    agent.save_replay(replay_path)
+                    print(f"Saved replay training state to {replay_path}", flush=True)
             if blocked_uploads == 0:
                 print("No score POST was attempted; no leaderboard upload was made.", flush=True)
             else:

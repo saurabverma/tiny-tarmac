@@ -18,10 +18,13 @@ from scripts.play_tiny_tarmac import (
     candidate_actions,
     choose_episode_settings,
     encode_candidate,
+    episode_reward_potential,
     parse_args,
     play_run,
     play_parallel_runs,
     replay_path_for,
+    remember_transition,
+    should_persist_replay,
 )
 
 
@@ -112,6 +115,38 @@ class DQNAgentTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(agent.epsilon, 0.4)
         self.assertEqual(agent.decisions, 0)
+
+    def test_episode_reward_is_equal_weighted_and_uncapped(self):
+        self.assertAlmostEqual(episode_reward_potential(100, 60 * 100 / 10), 1.0)
+        self.assertAlmostEqual(episode_reward_potential(200, 60 * 200 / 20), 2.0)
+        self.assertAlmostEqual(episode_reward_potential(0, 60), 0.0)
+        with self.assertRaisesRegex(ValueError, "cannot be negative"):
+            episode_reward_potential(1, -1)
+
+    def test_transition_reward_is_change_in_combined_episode_potential(self):
+        agent = DQNAgent(FEATURE_SIZE, seed=18)
+        pending = {
+            "candidate_features": np.zeros((1, FEATURE_SIZE), dtype=np.float32),
+            "action_index": 0,
+            "score": 5,
+            "time": 60,
+        }
+        state = {"t": 120, "stats": {"score": 15}}
+        expected = episode_reward_potential(15, 120) - episode_reward_potential(5, 60)
+
+        remember_transition(
+            agent,
+            pending,
+            state,
+            np.empty((0, FEATURE_SIZE), dtype=np.float32),
+            True,
+        )
+
+        self.assertAlmostEqual(agent.memory[0][1], expected)
+
+    def test_replay_persistence_is_parallel_only(self):
+        self.assertFalse(should_persist_replay(1))
+        self.assertTrue(should_persist_replay(2))
 
     def test_airport_can_be_random_or_fixed_and_seed_can_be_replayed(self):
         rng = random.Random(123)

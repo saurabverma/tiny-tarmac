@@ -111,17 +111,20 @@ python scripts/play_tiny_tarmac.py -m 4
 ```
 
 `-m N` is an alias for `--parallel-games N`. Parallel games share one DQN and replay
-buffer, then save one checkpoint after all episodes finish. By default, each worker
+buffer, then save one checkpoint and replay sidecar after all episodes finish. By default, each worker
 randomizes its airport, speed (1x–4x), and poll interval (20–100ms). Explicit `-a`, `-s`,
 or `-p` values apply to every worker; single-game defaults remain 1x and 100ms. A
 supplied `--seed S` gives workers seeds `S`, `S+1`, and so on. Parallel mode cannot be
 combined with `--headed`.
 
-The bot saves model weights to `weights/tiny_tarmac_dqn.npz` and replay training data
-separately to `weights/tiny_tarmac_dqn.replay.npz` after each run; both are loaded on
-the next training run. Use `--fresh` to start with new weights and replay, or
-`--weights PATH` to choose a model checkpoint. For an apples-to-apples policy check,
-evaluate greedily without training or changing either file:
+Training rewards score generation rate and total score equally, using 10 points/min
+and 100 points as reference scales. The reward is uncapped, so longer games can keep
+earning for additional scores. Single-game runs continue to train online and save
+model weights to `weights/tiny_tarmac_dqn.npz`, but do not load or save replay data.
+Parallel training also loads and saves replay data separately to
+`weights/tiny_tarmac_dqn.replay.npz`. Use `--fresh` to start with new weights and
+replay, or `--weights PATH` to choose a model checkpoint. For an apples-to-apples
+policy check, evaluate greedily without training or changing either file:
 
 ```bash
 python scripts/play_tiny_tarmac.py --eval --airport chennai --seed 424242
